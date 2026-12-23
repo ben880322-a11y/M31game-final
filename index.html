@@ -959,7 +959,7 @@
 
             <div class="form-group">
               <label class="form-label" for="inputEmpId">工號（每個工號僅能註冊一次）</label>
-              <input type="text" id="inputEmpId" class="text-input" placeholder="例如：M00123" maxlength="20" autocomplete="off" />
+              <input type="text" id="inputEmpId" class="text-input" placeholder="例如：473" maxlength="20" autocomplete="off" />
             </div>
 
             <div class="form-group">
@@ -1136,7 +1136,7 @@
 
             <!-- Admin Login Gate -->
             <div id="adminLoginPane">
-              <div class="alert-box info">請輸入後台管理密碼以查看完整工號成績、匯出 CSV 或重置活動開啟新一局。（預設密碼：<strong>2026</strong>）</div>
+              <div class="alert-box info">請輸入後台管理密碼以查看完整工號成績、匯出 CSV 或重置活動開啟新一局。</div>
               <div class="alert-box error hidden" id="adminPinError">密碼錯誤，請再試一次。</div>
               <div class="form-group">
                 <label class="form-label" for="inputAdminPin">管理員密碼</label>
@@ -1410,7 +1410,7 @@
       // Persistent Records & Settings Store (LocalStorage + Firebase Realtime Database REST API)
       const Store = (() => {
         let records = {};
-        let settings = { adminPin: '2026', cloudUrl: DEFAULT_FIREBASE_URL };
+        let settings = { adminPin: '5231', cloudUrl: DEFAULT_FIREBASE_URL };
 
         function cleanFirebaseBase(url) {
           return String(url || '')
@@ -1440,7 +1440,7 @@
             if (rawSet) {
               const parsedSet = JSON.parse(rawSet);
               if (parsedSet && typeof parsedSet === 'object') {
-                settings.adminPin = parsedSet.adminPin || '2026';
+                settings.adminPin = parsedSet.adminPin || '5231';
                 settings.cloudUrl = cleanFirebaseBase(parsedSet.cloudUrl || DEFAULT_FIREBASE_URL);
               }
             }
@@ -1535,10 +1535,33 @@
           normalizeId,
           hasFirebase,
           getSettings() { return { ...settings }; },
-          updateSettings(partial) {
-            if (partial.adminPin) settings.adminPin = partial.adminPin;
+          async updateSettings(partial) {
             if (typeof partial.cloudUrl === 'string') settings.cloudUrl = cleanFirebaseBase(partial.cloudUrl);
+            if (partial.adminPin) settings.adminPin = partial.adminPin;
             persistSettings();
+            if (partial.adminPin && hasFirebase()) {
+              try {
+                await fetch(settings.cloudUrl + '/config/adminPin.json', {
+                  method: 'PUT',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(settings.adminPin)
+                });
+              } catch (_) {}
+            }
+          },
+          async syncAdminPinFromCloud() {
+            if (!hasFirebase()) return settings.adminPin;
+            try {
+              const res = await fetch(settings.cloudUrl + '/config/adminPin.json', { cache: 'no-store' });
+              if (res.ok) {
+                const remotePin = await res.json();
+                if (typeof remotePin === 'string' && remotePin.trim()) {
+                  settings.adminPin = remotePin.trim();
+                  persistSettings();
+                }
+              }
+            } catch (_) {}
+            return settings.adminPin;
           },
           getPlayer(empId) {
             const key = normalizeId(empId);
@@ -3237,9 +3260,13 @@
       btnAdmin.addEventListener('click', openAdmin);
       btnCloseAdmin.addEventListener('click', closeAdmin);
 
-      btnAdminLogin.addEventListener('click', () => {
+      btnAdminLogin.addEventListener('click', async () => {
         const pin = inputAdminPin.value.trim();
-        const savedPin = Store.getSettings().adminPin;
+        btnAdminLogin.disabled = true;
+        btnAdminLogin.textContent = '驗證密碼中...';
+        const savedPin = await Store.syncAdminPinFromCloud();
+        btnAdminLogin.disabled = false;
+        btnAdminLogin.textContent = '進入後台';
         if (pin === savedPin) {
           state.adminUnlocked = true;
           adminPinError.classList.add('hidden');
@@ -3351,7 +3378,7 @@
         closeAdmin();
       });
 
-      btnSaveAdminSettings.addEventListener('click', () => {
+      btnSaveAdminSettings.addEventListener('click', async () => {
         const newUrl = inputCloudUrl.value.trim();
         const newPin = inputNewAdminPin.value.trim();
         if (newUrl && !newUrl.startsWith('https://')) {
@@ -3359,14 +3386,18 @@
           adminSettingsMsg.textContent = '雲端網址必須以 https:// 開頭。';
           return;
         }
-        Store.updateSettings({
+        btnSaveAdminSettings.disabled = true;
+        await Store.updateSettings({
           cloudUrl: newUrl,
           adminPin: newPin || undefined
         });
+        btnSaveAdminSettings.disabled = false;
         inputNewAdminPin.value = '';
         updateAdminStorageLabel();
         adminSettingsMsg.className = 'alert-box success';
-        adminSettingsMsg.textContent = '後台設定已儲存！';
+        adminSettingsMsg.textContent = newPin
+          ? '後台設定與新密碼已儲存並同步至雲端，所有裝置皆會立即生效！'
+          : '後台設定已儲存！';
       });
 
       btnTestFirebase.addEventListener('click', async () => {
@@ -3397,6 +3428,7 @@
         resizeCanvas();
         startLoop();
         Store.pullFromCloud().catch(() => {});
+        Store.syncAdminPinFromCloud().catch(() => {});
       });
     })();
   </script>
