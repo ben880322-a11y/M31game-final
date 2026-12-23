@@ -1103,9 +1103,13 @@
               本工號 3 次遊戲機會已全數用完，感謝參與！
             </div>
 
+            <div class="alert-box info" id="myRankBanner" style="margin:6px 0 8px;padding:7px 10px;text-align:center;font-weight:800;font-size:13px;">
+              🏅 目前總排名：第 -- 名 / 共 -- 人
+            </div>
+
             <div class="lb-section">
               <div class="lb-header">
-                <span>🏆 M31 即時排行榜公告</span>
+                <span>🏆 M31 即時排行榜（前 20 名）</span>
                 <span id="goLbCount" style="color:var(--text-muted);font-weight:700;">共 0 人</span>
               </div>
               <div class="lb-scroll">
@@ -1373,6 +1377,7 @@
       const noAttemptsNoticeEl = document.getElementById('noAttemptsNotice');
       const gameOverLbBody = document.getElementById('gameOverLbBody');
       const goLbCountEl = document.getElementById('goLbCount');
+      const myRankBannerEl = document.getElementById('myRankBanner');
       const btnRestart = document.getElementById('btnRestart');
       const btnSwitchPlayer = document.getElementById('btnSwitchPlayer');
 
@@ -1969,7 +1974,24 @@
           );
         }).join('');
 
-        tbodyEl.innerHTML = rowsHtml;
+        let finalHtml = rowsHtml;
+        if (!isAdmin && highlightEmpId) {
+          const myIdx = list.findIndex(r => r.empId === highlightEmpId);
+          if (myIdx >= limit) {
+            const me = list[myIdx];
+            const avatarSrc = (CHAR_SOURCES[me.character] || CHAR_SOURCES.female).idle;
+            const landText = (me.bestLandings !== undefined && me.bestLandings !== null) ? (me.bestLandings + '觸') : '--';
+            finalHtml +=
+              '<tr><td colspan="4" style="text-align:center;color:#64748b;padding:2px;font-size:10px;">⋮</td></tr>' +
+              '<tr class="me-row">' +
+                '<td><strong>' + (myIdx + 1) + '</strong></td>' +
+                '<td><img class="lb-avatar" src="' + avatarSrc + '" alt="" /><strong>' + escapeHtml(me.name) + '</strong> <span style="color:#93c5fd;font-size:10.5px;">' + escapeHtml(me.empId) + '</span></td>' +
+                '<td><span style="color:#ffd000;font-weight:900;">' + formatFloor(me.bestFloor || 0) + '</span> <span style="color:#67e8f9;font-size:10px;">(' + escapeHtml(landText) + ')</span></td>' +
+                '<td style="color:#dbeafe;">' + (me.attemptsUsed || 0) + '/' + MAX_ATTEMPTS + '</td>' +
+              '</tr>';
+          }
+        }
+        tbodyEl.innerHTML = finalHtml;
         return list.length;
       }
 
@@ -2305,11 +2327,19 @@
         finalRemainingEl.textContent = remaining + ' / ' + MAX_ATTEMPTS;
         newRecordBadgeEl.classList.toggle('hidden', !isNewRecord);
 
+        const fullList = Store.getLeaderboard();
+        const myRankIdx = empId ? fullList.findIndex(r => r.empId === empId) : -1;
         const totalPlayers = renderLeaderboardRows(gameOverLbBody, {
           highlightEmpId: empId,
           limit: 20
         });
         goLbCountEl.textContent = '共 ' + totalPlayers + ' 人上榜';
+        if (myRankIdx >= 0) {
+          myRankBannerEl.textContent = '🏅 你的目前排名：第 ' + (myRankIdx + 1) + ' 名 / 共 ' + totalPlayers + ' 人';
+          myRankBannerEl.classList.remove('hidden');
+        } else {
+          myRankBannerEl.classList.add('hidden');
+        }
 
         if (remaining > 0) {
           noAttemptsNoticeEl.classList.add('hidden');
@@ -3432,11 +3462,17 @@
         btnRetryUpload.textContent = '🔄 重新上傳本局成績';
         if (ok) {
           uploadFailedBoxEl.classList.add('hidden');
+          const fullList = Store.getLeaderboard();
+          const myRankIdx = fullList.findIndex(r => r.empId === state.currentPlayer.empId);
           const totalPlayers = renderLeaderboardRows(gameOverLbBody, {
             highlightEmpId: state.currentPlayer.empId,
             limit: 20
           });
           goLbCountEl.textContent = '共 ' + totalPlayers + ' 人上榜';
+          if (myRankIdx >= 0) {
+            myRankBannerEl.textContent = '🏅 你的目前排名：第 ' + (myRankIdx + 1) + ' 名 / 共 ' + totalPlayers + ' 人';
+            myRankBannerEl.classList.remove('hidden');
+          }
         }
       });
 
