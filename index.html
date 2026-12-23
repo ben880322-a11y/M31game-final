@@ -970,7 +970,7 @@
             <button type="button" class="primary-btn" id="btnStart">▶ 下一步：選擇人物</button>
             <button type="button" class="secondary-btn hidden" id="btnContinueExisting">以已註冊角色繼續剩餘次數</button>
             <button type="button" class="secondary-btn" id="btnViewLeaderboardHome">🏆 查看目前排行榜</button>
-            <p class="hint-text">鍵盤 ← → 或 A / D 奔跑移動，手機直接按下方街機鍵</p>
+
           </div>
         </section>
 
@@ -1094,8 +1094,13 @@
               </div>
             </div>
 
+            <div class="alert-box warn hidden" id="uploadFailedBox">
+              網路連線不穩，本局成績尚未同步至排行榜。
+              <button type="button" class="secondary-btn" id="btnRetryUpload" style="margin-top:6px;padding:6px 10px;font-size:12px;">🔄 重新上傳本局成績</button>
+            </div>
+
             <div class="alert-box error hidden" id="noAttemptsNotice">
-              本工號 3 次遊戲機會已全數用完，無法再重新開始遊戲。感謝參與 M31 尾牙電玩大賽！
+              本工號 3 次遊戲機會已全數用完，感謝參與！
             </div>
 
             <div class="lb-section">
@@ -1363,6 +1368,8 @@
       const finalRemainingEl = document.getElementById('finalRemaining');
       const deathReasonEl = document.getElementById('deathReason');
       const newRecordBadgeEl = document.getElementById('newRecordBadge');
+      const uploadFailedBoxEl = document.getElementById('uploadFailedBox');
+      const btnRetryUpload = document.getElementById('btnRetryUpload');
       const noAttemptsNoticeEl = document.getElementById('noAttemptsNotice');
       const gameOverLbBody = document.getElementById('gameOverLbBody');
       const goLbCountEl = document.getElementById('goLbCount');
@@ -1470,55 +1477,115 @@
           return Boolean(settings.cloudUrl && settings.cloudUrl.startsWith('https://'));
         }
 
+        async function fetchWithRetry(url, options = {}, timeoutMs = 5000, maxRetries = 2) {
+          let lastErr = null;
+          for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+            try {
+              const res = await fetch(url, {
+                ...options,
+                signal: controller ? controller.signal : undefined
+              });
+              if (timer) clearTimeout(timer);
+              if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
+                return res;
+              }
+              lastErr = new Error('http_' + res.status);
+            } catch (err) {
+              if (timer) clearTimeout(timer);
+              lastErr = err;
+            }
+            if (attempt < maxRetries) {
+              await new Promise(r => setTimeout(r, 350 * (attempt + 1)));
+            }
+          }
+          throw lastErr || new Error('network');
+        }
+
+        function sanitizeRecord(raw, fallbackKey) {
+          const key = normalizeId((raw && raw.empId) || fallbackKey);
+          if (!key) return null;
+          return {
+            empId: key,
+            name: String((raw && raw.name) || ''),
+            character: raw && raw.character === 'male' ? 'male' : 'female',
+            bestFloor: Number((raw && raw.bestFloor) || 0),
+            bestLandings: (raw && raw.bestLandings !== undefined && raw.bestLandings !== null) ? Number(raw.bestLandings) : null,
+            attemptsUsed: Number((raw && raw.attemptsUsed) || 0),
+            scores: (raw && Array.isArray(raw.scores)) ? raw.scores.map(Number) : [],
+            landingsHistory: (raw && Array.isArray(raw.landingsHistory)) ? raw.landingsHistory.map(Number) : [],
+            updatedAt: (raw && raw.updatedAt) || new Date().toISOString()
+          };
+        }
+
         async function putPlayerToFirebase(rec) {
-          if (!hasFirebase()) return false;
+          if (!hasFirebase()) return true;
           try {
             const url = settings.cloudUrl + '/players/' + encodeURIComponent(safeKey(rec.empId)) + '.json';
-            const res = await fetch(url, {
+            const res = await fetchWithRetry(url, {
               method: 'PUT',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(rec)
-            });
-            return res.ok;
+            }, 5000, 2);
+            return Boolean(res && res.ok);
           } catch (_) {
             return false;
           }
         }
 
         async function deletePlayerFromFirebase(empId) {
-          if (!hasFirebase()) return false;
+          if (!hasFirebase()) return true;
           try {
             const url = settings.cloudUrl + '/players/' + encodeURIComponent(safeKey(empId)) + '.json';
-            const res = await fetch(url, { method: 'DELETE' });
-            return res.ok;
+            const res = await fetchWithRetry(url, { method: 'DELETE' }, 5000, 2);
+            return Boolean(res && res.ok);
           } catch (_) {
             return false;
           }
         }
 
+        async function pullSinglePlayer(empId) {
+          const key = normalizeId(empId);
+          if (!key) return { ok: false, record: null };
+          if (!hasFirebase()) return { ok: true, record: records[key] || null };
+          try {
+            const url = settings.cloudUrl + '/players/' + encodeURIComponent(safeKey(key)) + '.json';
+            const res = await fetchWithRetry(url, { cache: 'no-store' }, 4500, 2);
+            if (!res.ok) return { ok: false, record: records[key] || null };
+            const raw = await res.json();
+            if (raw && typeof raw === 'object') {
+              const clean = sanitizeRecord(raw, key);
+              if (clean) {
+                records[key] = clean;
+                persistRecords();
+                return { ok: true, record: clean };
+              }
+            } else {
+              // Not found on cloud (or cleared by admin reset)
+              if (records[key]) {
+                delete records[key];
+                persistRecords();
+              }
+              return { ok: true, record: null };
+            }
+          } catch (_) {
+            return { ok: false, record: records[key] || null };
+          }
+          return { ok: true, record: null };
+        }
+
         async function pullFromCloud() {
           if (!hasFirebase()) return { ok: false, reason: 'no_url' };
           try {
-            const res = await fetch(settings.cloudUrl + '/players.json', { cache: 'no-store' });
+            const res = await fetchWithRetry(settings.cloudUrl + '/players.json', { cache: 'no-store' }, 6000, 2);
             if (!res.ok) return { ok: false, reason: 'http_' + res.status };
             const data = await res.json();
             const fresh = {};
             if (data && typeof data === 'object') {
               for (const raw of Object.values(data)) {
-                if (!raw || !raw.empId) continue;
-                const key = normalizeId(raw.empId);
-                if (!key) continue;
-                fresh[key] = {
-                  empId: key,
-                  name: String(raw.name || ''),
-                  character: raw.character === 'male' ? 'male' : 'female',
-                  bestFloor: Number(raw.bestFloor || 0),
-                  bestLandings: (raw.bestLandings !== undefined && raw.bestLandings !== null) ? Number(raw.bestLandings) : null,
-                  attemptsUsed: Number(raw.attemptsUsed || 0),
-                  scores: Array.isArray(raw.scores) ? raw.scores.map(Number) : [],
-                  landingsHistory: Array.isArray(raw.landingsHistory) ? raw.landingsHistory.map(Number) : [],
-                  updatedAt: raw.updatedAt || new Date().toISOString()
-                };
+                const clean = sanitizeRecord(raw, '');
+                if (clean) fresh[clean.empId] = clean;
               }
             }
             records = fresh;
@@ -1567,6 +1634,7 @@
             const key = normalizeId(empId);
             return key && records[key] ? records[key] : null;
           },
+          pullSinglePlayer,
           async registerPlayer(empId, name, character) {
             const key = normalizeId(empId);
             if (!key || records[key]) return null;
@@ -1586,13 +1654,22 @@
             await putPlayerToFirebase(rec);
             return rec;
           },
+          async consumeAttempt(empId) {
+            const key = normalizeId(empId);
+            const rec = records[key];
+            if (!rec || (rec.attemptsUsed || 0) >= MAX_ATTEMPTS) return { ok: false, record: rec || null };
+            rec.attemptsUsed = Math.min(MAX_ATTEMPTS, (rec.attemptsUsed || 0) + 1);
+            rec.updatedAt = new Date().toISOString();
+            persistRecords();
+            const synced = await putPlayerToFirebase(rec);
+            return { ok: true, synced, record: rec };
+          },
           async recordRun(empId, floorReached, landingsCount) {
             const key = normalizeId(empId);
             const rec = records[key];
             if (!rec) return null;
             const prevBestFloor = rec.bestFloor || 0;
             const prevBestLandings = (rec.bestLandings !== undefined && rec.bestLandings !== null) ? Number(rec.bestLandings) : Infinity;
-            rec.attemptsUsed = Math.min(MAX_ATTEMPTS, (rec.attemptsUsed || 0) + 1);
             rec.scores = Array.isArray(rec.scores) ? rec.scores : [];
             rec.scores.push(floorReached);
             rec.landingsHistory = Array.isArray(rec.landingsHistory) ? rec.landingsHistory : [];
@@ -1608,9 +1685,17 @@
             }
             rec.updatedAt = new Date().toISOString();
             persistRecords();
-            await putPlayerToFirebase(rec);
+            const synced = await putPlayerToFirebase(rec);
             if (hasFirebase()) await pullFromCloud();
-            return { record: records[key] || rec, isNewPersonalBest };
+            return { record: records[key] || rec, isNewPersonalBest, synced };
+          },
+          async retryUploadPlayer(empId) {
+            const key = normalizeId(empId);
+            const rec = records[key];
+            if (!rec) return false;
+            const ok = await putPlayerToFirebase(rec);
+            if (ok && hasFirebase()) await pullFromCloud();
+            return ok;
           },
           getLeaderboard() {
             return Object.values(records).sort((a, b) => {
@@ -1801,7 +1886,7 @@
           const remaining = Math.max(0, MAX_ATTEMPTS - used);
           hudPlayerBadgeEl.textContent = state.currentPlayer.name + ' (' + state.currentPlayer.empId + ')';
           if (state.mode === 'playing' || state.mode === 'paused') {
-            hudAttemptsBadgeEl.textContent = 'RUN ' + Math.min(MAX_ATTEMPTS, used + 1) + '/' + MAX_ATTEMPTS;
+            hudAttemptsBadgeEl.textContent = 'RUN ' + Math.max(1, Math.min(MAX_ATTEMPTS, used)) + '/' + MAX_ATTEMPTS;
           } else {
             hudAttemptsBadgeEl.textContent = 'COIN ' + remaining + '/' + MAX_ATTEMPTS;
           }
@@ -1910,10 +1995,14 @@
 
         if (Store.hasFirebase()) {
           btnStart.disabled = true;
-          btnStart.textContent = '連線確認工號中...';
-          await Store.pullFromCloud();
+          btnStart.textContent = '確認工號中...';
+          const check = await Store.pullSinglePlayer(empId);
           btnStart.disabled = false;
           btnStart.textContent = '▶ 下一步：選擇人物';
+          if (!check.ok) {
+            showRegAlert('warn', '網路連線不穩，請確認訊號後再試一次。');
+            return;
+          }
         }
 
         const existing = Store.getPlayer(empId);
@@ -1974,8 +2063,22 @@
         startGameForPlayer(rec);
       }
 
-      function startGameForPlayer(rec) {
+      async function startGameForPlayer(rec) {
+        if (!rec) {
+          backToRegistration();
+          return;
+        }
+        if (Store.hasFirebase()) {
+          const latest = await Store.pullSinglePlayer(rec.empId);
+          if (latest.ok && latest.record) rec = latest.record;
+        }
         if (!rec || rec.attemptsUsed >= MAX_ATTEMPTS) {
+          backToRegistration();
+          showRegAlert('error', '此工號 3 次挑戰機會已用完，無法再開始遊戲。');
+          return;
+        }
+        const consumed = await Store.consumeAttempt(rec.empId);
+        if (!consumed.ok) {
           backToRegistration();
           showRegAlert('error', '此工號 3 次挑戰機會已用完，無法再開始遊戲。');
           return;
@@ -1994,6 +2097,7 @@
         helpOverlay.classList.add('hidden');
         gameOverOverlay.classList.add('hidden');
         publicLbOverlay.classList.add('hidden');
+        uploadFailedBoxEl.classList.add('hidden');
         btnPause.textContent = '⏸';
         btnPause.setAttribute('aria-pressed', 'false');
         updateHUD();
@@ -2178,6 +2282,7 @@
         let empId = '';
 
         let bestLandings = state.landings;
+        let syncedOk = true;
         if (state.currentPlayer) {
           empId = state.currentPlayer.empId;
           const result = await Store.recordRun(empId, state.floor, state.landings);
@@ -2185,9 +2290,11 @@
             state.bestFloor = result.record.bestFloor;
             bestLandings = result.record.bestLandings;
             isNewRecord = result.isNewPersonalBest;
+            syncedOk = result.synced !== false;
             remaining = Math.max(0, MAX_ATTEMPTS - result.record.attemptsUsed);
           }
         }
+        uploadFailedBoxEl.classList.toggle('hidden', syncedOk);
         updateHUD();
 
         deathReasonEl.textContent = reasonText;
@@ -2262,7 +2369,7 @@
         publicLbMsg.classList.add('hidden');
         publicLbOverlay.classList.remove('hidden');
         if (Store.hasFirebase()) {
-          publicLbSubtitle.textContent = '正在同步 Firebase 最新排行榜...';
+          publicLbSubtitle.textContent = '正在更新排行榜...';
           await Store.pullFromCloud();
         }
         const count = renderLeaderboardRows(publicLbBody, {
@@ -3217,7 +3324,7 @@
         state.mode = 'start';
       });
 
-      btnRestart.addEventListener('click', () => {
+      btnRestart.addEventListener('click', async () => {
         if (!state.currentPlayer) {
           backToRegistration();
           return;
@@ -3228,7 +3335,9 @@
           btnRestart.classList.add('hidden');
           return;
         }
-        startGameForPlayer(rec);
+        btnRestart.disabled = true;
+        await startGameForPlayer(rec);
+        btnRestart.disabled = false;
       });
 
       btnSwitchPlayer.addEventListener('click', () => {
@@ -3310,8 +3419,25 @@
           limit: 50
         });
         publicLbSubtitle.textContent = '共 ' + count + ' 位玩家參與 · 依最高樓層排序';
-        publicLbMsg.className = 'alert-box ' + (res.ok ? 'success' : 'info');
-        publicLbMsg.textContent = res.ok ? '✅ 已從 Firebase 同步最新排行榜！' : '已更新本機排行榜。';
+        publicLbMsg.className = 'alert-box ' + (res.ok ? 'success' : 'warn');
+        publicLbMsg.textContent = res.ok ? '✅ 已更新最新排行榜' : '⚠️ 網路連線不穩，暫時顯示已載入的排行。';
+      });
+
+      btnRetryUpload.addEventListener('click', async () => {
+        if (!state.currentPlayer) return;
+        btnRetryUpload.disabled = true;
+        btnRetryUpload.textContent = '上傳中...';
+        const ok = await Store.retryUploadPlayer(state.currentPlayer.empId);
+        btnRetryUpload.disabled = false;
+        btnRetryUpload.textContent = '🔄 重新上傳本局成績';
+        if (ok) {
+          uploadFailedBoxEl.classList.add('hidden');
+          const totalPlayers = renderLeaderboardRows(gameOverLbBody, {
+            highlightEmpId: state.currentPlayer.empId,
+            limit: 20
+          });
+          goLbCountEl.textContent = '共 ' + totalPlayers + ' 人上榜';
+        }
       });
 
       btnShareAdminLb.addEventListener('click', async () => {
@@ -3427,8 +3553,7 @@
         resetGame();
         resizeCanvas();
         startLoop();
-        Store.pullFromCloud().catch(() => {});
-        Store.syncAdminPinFromCloud().catch(() => {});
+        // Avoid fetching full leaderboard on initial page load for 300-player concurrency
       });
     })();
   </script>
